@@ -4,13 +4,10 @@ import json
 import os
 import re
 import secrets
-import time
 import urllib.error
 import urllib.request
 import uuid
-from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from threading import Lock
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel
@@ -19,28 +16,24 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .db import get_db
-from .models import AuthSession, SignupOtp, User
+from .models import AuthFailure, AuthSession, SignupOtp, User
 from .store import StoreError
 
-COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "true").lower() != "false"
-COOKIE_PREFIX = "__Host-" if COOKIE_SECURE else ""
-SESSION_COOKIE = f"{COOKIE_PREFIX}hn_session"
-CSRF_COOKIE = f"{COOKIE_PREFIX}hn_csrf"
+SESSION_COOKIE = "__Host-hn_session"
+CSRF_COOKIE = "__Host-hn_csrf"
 CSRF_HEADER = "x-csrf-token"
 SESSION_SECONDS = 30 * 24 * 60 * 60
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MIN_PASSWORD, MAX_PASSWORD = 8, 256
 MAX_FAILURES = 10
+MAX_EMAIL_FAILURES = 100
+MAX_IP_SIGNUPS = 20
 FAILURE_WINDOW = 15 * 60
 OTP_SECONDS = 10 * 60
 OTP_COOLDOWN = 45
 MAX_OTP_ATTEMPTS = 5
 OTP_CODE = re.compile(r"^\d{6}$")
-
-_failures: dict[str, deque[float]] = defaultdict(deque)
-_failures_lock = Lock()
-
 
 def hash_password(password: str) -> str:
     salt = secrets.token_bytes(16)
@@ -60,26 +53,31 @@ def verify_password(password: str, stored: str) -> bool:
 DUMMY_HASH = hash_password(secrets.token_hex(16))
 
 
-def too_many_failures(key: str) -> bool:
-    now = time.monotonic()
-    with _failures_lock:
-        attempts = _failures.get(key)
-        if not attempts:
-            return False
-        while attempts and now - attempts[0] > FAILURE_WINDOW:
-            attempts.popleft()
-        if not attempts:
-            del _failures[key]
-        return len(attempts) >= MAX_FAILURES
-
-
-def record_failure(key: str) -> None:
-    with _failures_lock:
-        _failures[key].append(time.monotonic())
-
-
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def failure_window_start() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(seconds=FAILURE_WINDOW)
+
+
+def too_many_failures(db: Session, key: str, limit: int = MAX_FAILURES) -> bool:
+    count = db.scalar(
+        select(func.count())
+        .select_from(AuthFailure)
+        .where(AuthFailure.key == hash_token(key), AuthFailure.created_at > failure_window_start())
+    )
+    return (count or 0) >= limit
+
+
+def record_failure(db: Session, *keys: str) -> None:
+    db.execute(delete(AuthFailure).where(AuthFailure.created_at <= failure_window_start()))
+    db.add_all(AuthFailure(key=hash_token(key), created_at=datetime.now(timezone.utc)) for key in keys)
+    db.commit()
+
+
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else ""
 
 
 def set_cookie(response: Response, name: str, value: str, http_only: bool) -> None:
@@ -88,7 +86,7 @@ def set_cookie(response: Response, name: str, value: str, http_only: bool) -> No
         value,
         max_age=SESSION_SECONDS,
         path="/",
-        secure=COOKIE_SECURE,
+        secure=True,
         httponly=http_only,
         samesite="lax",
     )
@@ -158,10 +156,7 @@ def send_otp_email(email: str, code: str) -> None:
     sender_email = os.environ.get("BREVO_SENDER_EMAIL", "").strip()
     sender_name = os.environ.get("BREVO_SENDER_NAME", "HTML Notebook").strip() or "HTML Notebook"
     if not api_key or not sender_email:
-        if COOKIE_SECURE:
-            raise StoreError(500, "Email service is not configured (set BREVO_API_KEY and BREVO_SENDER_EMAIL)")
-        print(f"[DEV OTP] {email}: {code}", flush=True)
-        return
+        raise StoreError(500, "Email service is not configured (set BREVO_API_KEY and BREVO_SENDER_EMAIL)")
     payload = {
         "sender": {"name": sender_name, "email": sender_email},
         "to": [{"email": email}],
@@ -207,11 +202,12 @@ def me(request: Request, response: Response, db: Session = Depends(get_db)):
 
 
 @router.post("/signup")
-def signup(body: Credentials, db: Session = Depends(get_db)):
+def signup(body: Credentials, request: Request, db: Session = Depends(get_db)):
     email = clean_email(body.email)
     if not MIN_PASSWORD <= len(body.password) <= MAX_PASSWORD:
         raise StoreError(400, f"Use a password of at least {MIN_PASSWORD} characters")
-    if too_many_failures(f"signup:{email}"):
+    keys = (f"signup:{email}", f"signup-ip:{client_ip(request)}")
+    if too_many_failures(db, keys[0]) or too_many_failures(db, keys[1], MAX_IP_SIGNUPS):
         raise StoreError(429, "Too many requests. Try again in 15 minutes.")
     if db.scalar(select(User.id).where(User.email == email)):
         raise StoreError(409, "An account with this email already exists. Sign in instead.")
@@ -223,7 +219,7 @@ def signup(body: Credentials, db: Session = Depends(get_db)):
     otp_hash = hash_token(f"{email}:{code}")
     pw_hash = hash_password(body.password)
     send_otp_email(email, code)
-    record_failure(f"signup:{email}")
+    record_failure(db, *keys)
     db.execute(delete(SignupOtp).where(SignupOtp.expires_at <= func.now()))
     pending = db.get(SignupOtp, email)
     expires_at = now + timedelta(seconds=OTP_SECONDS)
@@ -282,14 +278,15 @@ def verify_signup(body: VerifySignupIn, response: Response, db: Session = Depend
 
 
 @router.post("/login")
-def login(body: Credentials, response: Response, db: Session = Depends(get_db)):
+def login(body: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
-    if too_many_failures(email):
+    keys = (f"login:{email}:{client_ip(request)}", f"login:{email}")
+    if too_many_failures(db, keys[0]) or too_many_failures(db, keys[1], MAX_EMAIL_FAILURES):
         raise StoreError(429, "Too many failed attempts. Try again in 15 minutes.")
     user = db.scalar(select(User).where(User.email == email))
     valid = verify_password(body.password[:MAX_PASSWORD], user.password_hash if user else DUMMY_HASH)
     if not user or not valid:
-        record_failure(email)
+        record_failure(db, *keys)
         raise StoreError(401, "Email or password is incorrect")
     start_session(db, response, user)
     return {"user": public(user)}
@@ -301,6 +298,6 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     if token:
         db.execute(delete(AuthSession).where(AuthSession.token_hash == hash_token(token)))
         db.commit()
-    response.delete_cookie(SESSION_COOKIE, path="/", secure=COOKIE_SECURE, httponly=True, samesite="lax")
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
     issue_csrf(response)
     return {"user": None}

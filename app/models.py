@@ -51,6 +51,14 @@ class SignupOtp(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class AuthFailure(Base):
+    __tablename__ = "auth_failures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class SharedLink(Base):
     __tablename__ = "shared_links"
     __table_args__ = (UniqueConstraint("user_id", "page_path", name="uq_shared_links_user_page"),)
@@ -72,6 +80,6 @@ class UserGoogleDrive(Base):
     access_token_enc: Mapped[str] = mapped_column(String(2048), default="")
     token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     root_folder_id: Mapped[str] = mapped_column(String(128))
-    root_folder_name: Mapped[str] = mapped_column(String(255), default="HTML Notebook")
+    root_folder_name: Mapped[str] = mapped_column(String(255), default="html-notes-app")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

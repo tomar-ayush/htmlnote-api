@@ -186,7 +186,9 @@ def order_set(order: dict, kind: str, parent: str, items: list[str], split_rel_f
     raise StoreError(400, "Invalid reorder target")
 
 _CACHE_LOCK = threading.Lock()
-_ENDPOINT_CACHE: OrderedDict[tuple[str, bool], str] = OrderedDict()
+_ENDPOINT_CACHE: OrderedDict[tuple[str, bool], tuple[str, float]] = OrderedDict()
+ENDPOINT_TTL_SEC = 60.0
+_ORDER_LOCKS = [threading.Lock() for _ in range(64)]
 _CLIENT_CACHE: OrderedDict[tuple[str, str, str, str, bool], object] = OrderedDict()
 _LAST_SNAPSHOT: OrderedDict[tuple[str, str, str], int] = OrderedDict()
 _USAGE_CACHE: OrderedDict[tuple[str, str, str], tuple[int, float]] = OrderedDict()
@@ -208,9 +210,9 @@ def validate_endpoint(endpoint_url: str) -> str:
     cache_key = (cleaned, allow_insecure)
     with _CACHE_LOCK:
         cached = _ENDPOINT_CACHE.get(cache_key)
-        if cached is not None:
+        if cached is not None and time.monotonic() - cached[1] < ENDPOINT_TTL_SEC:
             _ENDPOINT_CACHE.move_to_end(cache_key)
-            return cached
+            return cached[0]
     u = urlsplit(cleaned)
     allowed = ("https", "http") if allow_insecure else ("https",)
     if u.scheme.lower() not in allowed:
@@ -231,7 +233,8 @@ def validate_endpoint(endpoint_url: str) -> str:
                 raise StoreError(400, "Private or internal endpoint addresses are not allowed")
     normalized = f"{u.scheme.lower()}://{u.netloc}"
     with _CACHE_LOCK:
-        _ENDPOINT_CACHE[cache_key] = normalized
+        _ENDPOINT_CACHE[cache_key] = (normalized, time.monotonic())
+        _ENDPOINT_CACHE.move_to_end(cache_key)
         if len(_ENDPOINT_CACHE) > 256:
             _ENDPOINT_CACHE.popitem(last=False)
     return normalized
@@ -512,6 +515,12 @@ class Store:
             ContentType="application/json; charset=utf-8",
         )
 
+    def _update_order(self, change) -> None:
+        with _ORDER_LOCKS[hash(self._usage_key()) % len(_ORDER_LOCKS)]:
+            order = self._read_order()
+            change(order)
+            self._write_order(order)
+
     def tree(self) -> list[dict]:
         notebooks_map: dict[str, set[str]] = {}
         pages_map: dict[tuple[str, str], list[dict]] = {}
@@ -621,9 +630,7 @@ class Store:
             i += 1
         rel = f"{parent_rel}{candidate}"
         self._put_keep(rel)
-        order = self._read_order()
-        order_append_folder(order, parts, candidate)
-        self._write_order(order)
+        self._update_order(lambda order: order_append_folder(order, parts, candidate))
         return {"path": rel}
 
     def create_page(self, section: str, name: str, html: str) -> dict:
@@ -650,9 +657,7 @@ class Store:
         self._check_quota(added)
         self._put_text(self.full_key(rel), content)
         self._adjust_usage(added)
-        order = self._read_order()
-        order_append_page(order, sec_rel, filename)
-        self._write_order(order)
+        self._update_order(lambda order: order_append_page(order, sec_rel, filename))
         return {"path": rel}
 
     def page_exists(self, rel: str) -> bool:
@@ -765,9 +770,7 @@ class Store:
             self._delete_keys([src_key, *(o["Key"] for o in ver_objs)])
             self._adjust_usage(new_len - old_len)
             _evict_snapshot(self.endpoint_url, self.bucket, src_key)
-            order = self._read_order()
-            order_rename(order, parts, f"{new_stem}.html")
-            self._write_order(order)
+            self._update_order(lambda order: order_rename(order, parts, f"{new_stem}.html"))
             return {"path": dst_rel}
         if len(parts) not in (1, 2):
             raise StoreError(400, "Invalid path")
@@ -791,9 +794,7 @@ class Store:
             self._copy_key(obj["Key"], new_ver_prefix + obj["Key"][len(old_ver_prefix) :])
         self._delete_keys([*(o["Key"] for o in old_objs), *(o["Key"] for o in ver_objs)])
         _evict_snapshot(self.endpoint_url, self.bucket, old_prefix, is_prefix=True)
-        order = self._read_order()
-        order_rename(order, parts, new_leaf)
-        self._write_order(order)
+        self._update_order(lambda order: order_rename(order, parts, new_leaf))
         return {"path": dst_rel}
 
     def remove(self, rel: str) -> dict:
@@ -812,9 +813,7 @@ class Store:
             sec_rel = f"{parts[0]}/{parts[1]}"
             if not self._list_one(f"{sec_rel}/"):
                 self._put_keep(sec_rel)
-            order = self._read_order()
-            order_remove(order, parts)
-            self._write_order(order)
+            self._update_order(lambda order: order_remove(order, parts))
             return {"removed": True}
         if len(parts) not in (1, 2):
             raise StoreError(400, "Invalid path")
@@ -827,13 +826,9 @@ class Store:
         self._invalidate_usage()
         if len(parts) == 2 and not self._list_one(f"{parts[0]}/"):
             self._put_keep(parts[0])
-        order = self._read_order()
-        order_remove(order, parts)
-        self._write_order(order)
+        self._update_order(lambda order: order_remove(order, parts))
         return {"removed": True}
 
     def reorder(self, kind: str, parent: str, items: list[str]) -> dict:
-        order = self._read_order()
-        order_set(order, kind, parent, items, self.split_rel)
-        self._write_order(order)
+        self._update_order(lambda order: order_set(order, kind, parent, items, self.split_rel))
         return {"ok": True}

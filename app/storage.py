@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from .auth import COOKIE_SECURE, current_user
+from .auth import current_user
 from .db import get_db
 from .models import User, UserGoogleDrive, UserStorage
 from .store import Store, StoreError, clean_prefix, validate_endpoint
@@ -19,9 +19,7 @@ B2_ENDPOINT = re.compile(r"^https?://s3\.([a-z0-9-]+)\.backblazeb2\.com$", re.IG
 def _fernet() -> Fernet:
     raw = os.environ.get("SECRET_KEY", "").strip()
     if not raw:
-        if COOKIE_SECURE:
-            raise StoreError(500, "Server SECRET_KEY is not configured")
-        raw = "htmlnote-local-dev-secret"
+        raise StoreError(500, "Server SECRET_KEY is not configured")
     key = base64.urlsafe_b64encode(hashlib.sha256(raw.encode()).digest())
     return Fernet(key)
 

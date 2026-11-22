@@ -13,7 +13,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
-os.environ["COOKIE_SECURE"] = "false"
 os.environ["SECRET_KEY"] = "test-secret"
 os.environ["ALLOW_INSECURE_S3"] = "true"
 os.environ["ALLOWED_ORIGINS"] = "https://htmlnote-web.vercel.app"
@@ -222,7 +221,7 @@ class AsgiClient:
         if method in ("POST", "PUT", "PATCH", "DELETE"):
             if origin:
                 req_headers.append((b"origin", origin.encode("latin-1")))
-            req_headers.append((b"x-csrf-token", self.cookies.get("hn_csrf", "").encode("latin-1")))
+            req_headers.append((b"x-csrf-token", self.cookies.get("__Host-hn_csrf", "").encode("latin-1")))
         body = b""
         if json_body is not None:
             body = json.dumps(json_body).encode("utf-8")
@@ -333,7 +332,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
         alembic_cfg = AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
         alembic_cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
         script = ScriptDirectory.from_config(alembic_cfg)
-        self.assertEqual(script.get_heads(), ["0005"])
+        self.assertEqual(script.get_heads(), ["0006"])
         self.assertEqual(resolve_region("https://s3.us-west-004.backblazeb2.com", "auto"), "us-west-004")
         self.assertEqual(resolve_region("", "auto"), "us-east-1")
 
@@ -773,6 +772,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
 
         drive_files: dict[str, dict] = {}
         drive_lock = threading.Lock()
+        revoked: list[str] = []
         seq = {"n": 0}
 
         def next_id() -> str:
@@ -844,6 +844,10 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
                 qs = parse_qs(u.query, keep_blank_values=True)
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length else b""
+                if u.path == "/oauth/revoke":
+                    revoked.append(raw.decode("utf-8"))
+                    self._send_json(200, {})
+                    return
                 if u.path == "/oauth/token":
                     self._send_json(
                         200,
@@ -930,6 +934,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
             "GOOGLE_USERINFO_URL",
             "GOOGLE_DRIVE_API_BASE",
             "GOOGLE_DRIVE_UPLOAD_BASE",
+            "GOOGLE_REVOKE_URL",
         )
         prev = {k: os.environ.get(k) for k in env_keys}
         os.environ["GOOGLE_CLIENT_ID"] = "test-google-client-id"
@@ -938,6 +943,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
         os.environ["GOOGLE_USERINFO_URL"] = f"{gbase}/oauth/userinfo"
         os.environ["GOOGLE_DRIVE_API_BASE"] = f"{gbase}/drive/v3"
         os.environ["GOOGLE_DRIVE_UPLOAD_BASE"] = f"{gbase}/upload/drive/v3"
+        os.environ["GOOGLE_REVOKE_URL"] = f"{gbase}/oauth/revoke"
         try:
             user = AsgiClient(app)
             await user.request("GET", "/api/auth/me")
@@ -962,7 +968,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
 
             s, hdrs, _ = await user.request("GET", f"/api/drive/callback?code=mycode&state={state}")
             self.assertEqual(s, 302)
-            self.assertEqual(hdrs.get("location"), "/?drive=connected")
+            self.assertEqual(hdrs.get("location"), "/app?drive=connected")
 
             s, _, cfg = await user.request("GET", "/api/storage")
             self.assertEqual(s, 200)
@@ -970,7 +976,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(cfg["driveActive"])
             self.assertTrue(cfg["driveConnected"])
             self.assertEqual(cfg["driveEmail"], "writer@gmail.com")
-            self.assertEqual(cfg["driveFolderName"], "HTML Notebook")
+            self.assertEqual(cfg["driveFolderName"], "html-notes-app")
 
             s, _, _ = await user.request("POST", "/api/folder", {"parent": "", "name": "DriveNB"})
             self.assertEqual(s, 200)
@@ -1060,6 +1066,7 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s, 200)
             self.assertFalse(cfg["driveConnected"])
             self.assertEqual(cfg["mode"], "custom")
+            self.assertEqual(revoked, ["token=ref_123"])
 
             guest = AsgiClient(app)
             await guest.request("GET", "/api/auth/me")
@@ -1070,11 +1077,18 @@ class HtmlNoteApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(s, 302)
             self.assertIn("drive_error", hdrs.get("location", ""))
             s, hdrs, _ = await guest.request("GET", f"/api/drive/callback?code=mycode&state={login_state}")
-            self.assertEqual((s, hdrs.get("location")), (302, "/?drive=connected"))
+            self.assertEqual((s, hdrs.get("location")), (302, "/app"))
             s, _, me = await guest.request("GET", "/api/auth/me")
             self.assertEqual(me["user"]["email"], "writer@gmail.com")
             s, _, cfg = await guest.request("GET", "/api/storage")
-            self.assertEqual((cfg["mode"], cfg["driveEmail"]), ("gdrive", "writer@gmail.com"))
+            self.assertFalse(cfg["driveConnected"])
+            again = guest
+
+            for _ in range(10):
+                s, _, _ = await again.request("POST", "/api/auth/login", {"email": "writer@gmail.com", "password": "wrong-pass"})
+                self.assertEqual(s, 401)
+            s, _, _ = await again.request("POST", "/api/auth/login", {"email": "writer@gmail.com", "password": "wrong-pass"})
+            self.assertEqual(s, 429)
         finally:
             gserver.shutdown()
             gserver.server_close()

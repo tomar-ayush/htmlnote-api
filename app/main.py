@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -51,6 +51,8 @@ async def protect(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
+    if not request.url.path.startswith("/s/"):
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
     return response
 
 
@@ -196,4 +198,12 @@ def shared_page(token: str, db: Session = Depends(get_db)):
 
 
 if STATIC_DIR.is_dir():
+
+    @app.get("/app")
+    @app.get("/login")
+    @app.get("/privacy")
+    @app.get("/terms")
+    def spa_page():
+        return FileResponse(STATIC_DIR / "index.html")
+
     app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="frontend")

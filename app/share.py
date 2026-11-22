@@ -1,4 +1,7 @@
+from collections import OrderedDict
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,6 +15,9 @@ from .models import SharedLink, User, UserGoogleDrive, UserStorage
 from .store import Store, StoreError
 
 router = APIRouter(prefix="/api/share", tags=["share"])
+SHARE_TTL_SEC = 30.0
+_SHARE_LOCK = threading.Lock()
+_SHARE_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
 class ShareCreateIn(BaseModel):
@@ -130,11 +136,22 @@ def public_share(token: str, db: Session) -> str | None:
         db.delete(link)
         db.commit()
         return None
+    cache_key = f"{token}:{link.provider}:{link.page_path}"
+    with _SHARE_LOCK:
+        entry = _SHARE_CACHE.get(cache_key)
+    if entry and time.monotonic() - entry[0] < SHARE_TTL_SEC:
+        return entry[1]
     try:
         store = store_for_user(link.user_id, db, link.provider)
-        return store.read_page(link.page_path)
+        html = store.read_page(link.page_path)
     except (StoreError, FileNotFoundError):
         return None
+    with _SHARE_LOCK:
+        _SHARE_CACHE[cache_key] = (time.monotonic(), html)
+        _SHARE_CACHE.move_to_end(cache_key)
+        if len(_SHARE_CACHE) > 256:
+            _SHARE_CACHE.popitem(last=False)
+    return html
 
 
 def sync_renamed_shares(user_id: str, old_path: str, new_path: str, db: Session) -> None:
