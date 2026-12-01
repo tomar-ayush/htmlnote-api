@@ -122,11 +122,19 @@ def _request_raw(method: str, url: str, headers: dict[str, str] | None = None, d
         if err.code == 404:
             raise FileNotFoundError()
         detail = ""
+        revoked = False
         try:
             body = json.loads(err.read().decode("utf-8", errors="ignore"))
+            revoked = body.get("error") == "invalid_grant"
             detail = body.get("error_description") or body.get("error", {}).get("message") or ""
         except Exception:
             detail = ""
+        if revoked:
+            raise StoreError(
+                403,
+                "Your Google Drive connection has expired. Click the Drive button at the top right, "
+                "disconnect Google Drive, then connect it again.",
+            )
         if err.code in (401, 403):
             hint = f" Google said: {detail}" if detail else ""
             raise StoreError(403, f"Google Drive access denied or expired. Reconnect Google Drive in Storage.{hint}")
